@@ -408,6 +408,8 @@ input[type=range]::-moz-range-thumb{width:22px;height:22px;border-radius:50%;bac
 .citem.now{background:var(--color-accent-200)}
 .gcard.plitem{transition:background .2s}.gcard.now{background:var(--color-accent-200)}
 .gexl{display:flex;gap:8px;align-items:flex-start;justify-content:space-between}.gexl>div{flex:1;min-width:0}.gexl .iconbtn{flex:none;margin-top:2px}
+.rlab{font:700 calc(var(--fs,1)*12px) var(--font-heading);color:var(--color-neutral-700);margin:4px 0 -4px}
+.rnote{font-size:calc(var(--fs,1)*15px);line-height:1.8;color:var(--color-text);background:var(--color-bg);border-radius:var(--radius-md);padding:10px 14px}
 </style>
 </head>
 <body>
@@ -712,7 +714,37 @@ function startReview() {
   const q = dueCards().slice(0, remaining()).map(c => c.id);
   if (!q.length) return;
   session = { q, i: 0, show: false, requeued: {}, total: q.length };
-  render();
+  render(); prepReview(q);
+}
+// おさらいの答えに、例文の日本語訳と解説をつける。足りないものは、おさらいを始めたときに、まとめて Claude に作ってもらい、カードに保存する（次からはすぐ出る）
+const revPrep = { busy: false, ids: new Set() };
+function needPrep(c) { return (c.example && !exJaFor(c)) || !c.note; }
+async function prepReview(ids) {
+  if (revPrep.busy || !gcfg().ak) return;
+  const L = ids.map(id => S.cards.find(x => x.id === id)).filter(c => c && needPrep(c)).slice(0, 20);
+  if (!L.length) return;
+  revPrep.busy = true; L.forEach(c => revPrep.ids.add(c.id));
+  try {
+    const items = L.map((c, i) => Object.assign({ n: i + 1, kind: c.kind === 'fix' ? 'fix' : 'word', word: c.word, meaning: c.meaning || '', example: c.example || '' }, c.kind === 'fix' ? { wrong: c.wrong || '', original: c.orig || '' } : {}));
+    const o = await callClaudeJson('You are a concise English tutor for a Japanese learner. Reply with valid JSON only.', [{ role: 'user', content:
+      'For each review item below, write in simple Japanese that a junior high school student can understand:\n'
+      + '- "ja": a natural Japanese translation of "example" (an empty string if there is no example)\n'
+      + '- "note": 1-2 sentences explaining the word or expression: part of speech, how it is used and its nuance. For kind "fix", explain why "word" is correct and "wrong" was not.\n'
+      + 'Items:\n' + JSON.stringify(items) + '\nReply with JSON only (no code fences): {"items":[{"n":1,"ja":"...","note":"..."}]}' }], 3000);
+    (o.items || []).forEach(it => { const c = L[(+it.n || 0) - 1]; if (!c) return;
+      if (it.ja && c.example && !exJaFor(c)) c.exJa = String(it.ja);
+      if (it.note && !c.note) c.note = String(it.note); });
+    save();
+  } catch (e) {}
+  revPrep.busy = false; L.forEach(c => revPrep.ids.delete(c.id));
+  if (session && session.show && tab === 'home') render();   // 答えを見ているところなら、すぐ出す
+}
+function revAnswerHtml(c) {   // 答えの下：例文（直した文）と日本語訳、解説
+  const ja = exJaFor(c), pend = revPrep.ids.has(c.id), fix = c.kind === 'fix';
+  const ex = c.example ? `<div class="rlab">${fix ? '直した文' : '例文'}</div><div class="exbox"><div class="exl"><span>${esc(c.example)}</span><button class="iconbtn sm" data-t="${esc(c.example)}" onclick="speak(this.dataset.t)" aria-label="例文を聴く">${ic('volume', 16)}</button></div>${ja ? `<div class="ja">${esc(ja)}</div>` : pend ? '<div class="ja" style="opacity:.7">日本語訳を作っています…</div>' : ''}</div>` : '';
+  const notes = (fix ? [c.meaning, c.note] : [c.note]).filter(Boolean);
+  const nb = notes.length ? `<div class="rlab">解説</div><div class="rnote">${notes.map(esc).join('<br>')}</div>` : pend ? '<div class="rlab">解説</div><div class="rnote" style="opacity:.7">解説を作っています…</div>' : '';
+  return ex + nb;
 }
 function vReview() {
   const id = session.q[session.i];
@@ -724,9 +756,9 @@ function vReview() {
   $('#app').innerHTML = `<div class="hd"><h1>おさらい</h1><span class="sub" style="font:400 calc(var(--fs,1)*17px) var(--font-en-display)">${session.i + 1} / ${session.q.length}</span></div>
   <div class="progress"><i style="width:${pct}%"></i></div>
   <div class="rcard">${isFix ? (session.show
-    ? `<span class="chip" style="align-self:flex-start">直した表現</span><div style="font:calc(var(--fs,1)*18px)/1.7 var(--font-en-display);color:var(--color-neutral-700)">${wrongHtml()}</div><div style="display:flex;align-items:center;gap:12px"><span class="word fx"><ins class="a">${esc(c.word)}</ins></span>${sp}</div><div class="mean" style="font-size:calc(var(--fs,1)*18px)">${esc(c.meaning)}</div>${c.example ? `<div class="exbox"><div class="exl"><span>${esc(c.example)}</span><button class="iconbtn sm" data-t="${esc(c.example)}" onclick="speak(this.dataset.t)" aria-label="例文を聴く">${ic('volume', 16)}</button></div></div>` : ''}`
+    ? `<span class="chip" style="align-self:flex-start">直した表現</span><div style="font:calc(var(--fs,1)*18px)/1.7 var(--font-en-display);color:var(--color-neutral-700)">${wrongHtml()}</div><div style="display:flex;align-items:center;gap:12px"><span class="word fx"><ins class="a">${esc(c.word)}</ins></span>${sp}</div>${revAnswerHtml(c)}`
     : `<span class="chip" style="align-self:flex-start">直した表現</span><p class="sub" style="font-weight:700;margin:0">この英文を、正しく言いかえてみよう</p><div style="font:calc(var(--fs,1)*22px)/1.6 var(--font-en-display)">${wrongHtml()}</div><p class="sub" style="font-weight:700;margin:0">正しい言い方を思い出してから、下をタップ</p>`) : session.show
-    ? `<div style="display:flex;align-items:center;gap:12px"><span class="word sm">${esc(c.word)}</span>${sp}</div><div class="mean">${esc(c.meaning)}</div>${c.note ? `<div class="sub" style="font-weight:700">${esc(c.note)}</div>` : ''}${c.example ? `<div class="exbox"><div class="exl"><span>${esc(c.example)}</span><button class="iconbtn sm" data-t="${esc(c.example)}" onclick="speak(this.dataset.t)" aria-label="例文を聴く">${ic('volume', 16)}</button></div>${exJaFor(c) ? `<div class="ja">${esc(exJaFor(c))}</div>` : ''}</div>` : ''}`
+    ? `<div style="display:flex;align-items:center;gap:12px"><span class="word sm">${esc(c.word)}</span>${sp}</div><div class="mean">${esc(c.meaning)}</div>${revAnswerHtml(c)}`
     : isProd ? `<span class="chip" style="align-self:flex-start">英語を思い出す</span><p class="sub" style="font-weight:700;margin:0">日本語の意味から、英語を思い出してみよう</p><div class="mean">${esc(c.meaning)}</div><div style="font:calc(var(--fs,1)*20px)/1.7 var(--font-en-display)">${esc(clozeOf(c))}</div>${exJaFor(c) ? `<div class="sub" style="font-weight:700">${esc(exJaFor(c))}</div>` : ''}<p class="sub" style="font-weight:700;margin:0">思い出してから、下をタップ</p>`
     : `<span class="chip sage" style="align-self:flex-start">単語</span><div class="word">${esc(c.word)}</div><button class="btn soft" style="width:auto;align-self:flex-start" data-t="${esc(c.word)}" onclick="speak(this.dataset.t)">${ic('volume', 20)}聴く</button><p class="sub" style="font-weight:700;margin:0">意味を思い出してから、下をタップ</p>`}</div>
   ${session.show ? `<p class="sub center" style="margin:0 0 10px;font-weight:700">どのくらい思い出せた？</p><div class="stack">
@@ -762,7 +794,7 @@ function sentenceAround(i) {
 // 料金（1Mトークンあたりのドル）。Anthropic の公開価格（2026年11月）。キャッシュは使っていないが、念のため入れておく
 const PRICE = { 'claude-haiku-5-5': { i: 0.10, o: 0.50 }, 'claude-sonnet-5-5': { i: 2, o: 10 } };
 const USE_KIND = [[/dictionary/i, '単語調べ'], [/Write an English essay/, '英文づくり'], [/essay I am studying/, '単語・文法の解説'], [/sentence structure/, 'SVOC'],
-  [/Create one short writing task/, '練習：お題'], [/<answer>|Task for the learner/, '練習：添削'], [/chatting as a friendly/, '練習：会話'], [/recurring interests/, '関心テーマ']];
+  [/Create one short writing task/, '練習：お題'], [/<answer>|Task for the learner/, '練習：添削'], [/chatting as a friendly/, '練習：会話'], [/recurring interests/, '関心テーマ'], [/each review item below/, 'おさらいの訳・解説']];
 function useKind(system, messages) {
   const t = system + '\n' + ((messages[messages.length - 1] || {}).content || '');
   const k = USE_KIND.find(([re]) => re.test(t)); return k ? k[1] : 'その他';

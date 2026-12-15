@@ -485,6 +485,112 @@ function review(card, grade, now = Date.now(), rand = Math.random) {
 }
 /* ================== SRS-END ================== */
 
+/* ================== BACKUP-START（ドライブへの自動バックアップの頭脳。画面や localStorage には直接さわらない。tests/backup.test.mjs で確かめる） ================== */
+// バックアップ（控え）は、ドライブの「マイ英語_バックアップ」フォルダに置く。アプリが自分で作ったファイルしかさわらない（drive.file という許可）
+const BK = { FOLDER: 'マイ英語_バックアップ', FILE: 'マイ英語_バックアップ.json', ESSAY_MAX: 50, ARCH_MIN: 10 };
+// 英文は画面に出すのは新しい50件まで。あふれた古いものは消さずに「保管待ち（oldEssays）」へ。ドライブに保管できたら、この端末から外す
+function trimEssays(S, max) {
+  max = max || BK.ESSAY_MAX; S.oldEssays = S.oldEssays || [];
+  if (!S.essays || S.essays.length <= max) return 0;
+  const extra = S.essays.slice(max), have = new Set(S.oldEssays.map(e => e.id));
+  S.essays = S.essays.slice(0, max);
+  extra.forEach(e => { if (!have.has(e.id)) S.oldEssays.push(e); });
+  return extra.length;
+}
+// 読み込んだデータを、アプリの形にととのえる。手動の書き出しファイル（中身そのまま）でも、ドライブのバックアップ（包み紙つき）でもよい
+function normalizeData(d) {
+  if (d && d.app === 'my-eigo' && d.kind === 'backup') d = d.data;
+  if (!d || !Array.isArray(d.cards)) throw new Error('マイ英語のデータではありません');
+  d.settings = d.settings || { cap: 8, rate: 0.9 }; d.diaries = d.diaries || []; d.essays = d.essays || []; d.oldEssays = d.oldEssays || [];
+  d.autoState = d.autoState || { lastCheck: 0, files: {} }; d.outputs = d.outputs || []; d.dictCache = d.dictCache || {};
+  trimEssays(d); return d;
+}
+// 保存。いっぱいで入らないときは、作り直せる一時データ（①前回の日記の全文 ②辞書で調べた結果）から順に消して、学習データを守る
+function bkSave(ls, key, S, snapKey) {
+  const put = () => { try { ls.setItem(key, JSON.stringify(S)); return true; } catch (e) { return false; } };
+  const freed = [];
+  if (put()) return { ok: true, freed };
+  if (snapKey && ls.getItem(snapKey) != null) { ls.removeItem(snapKey); freed.push('snap'); if (put()) return { ok: true, freed }; }
+  if (S.dictCache && Object.keys(S.dictCache).length) { S.dictCache = {}; freed.push('dict'); if (put()) return { ok: true, freed }; }
+  return { ok: false, freed };
+}
+function storageBytes(ls) { let n = 0; for (let i = 0; i < ls.length; i++) { const k = ls.key(i), v = ls.getItem(k) || ''; n += (k.length + v.length) * 2; } return n; }   // 1文字＝2バイトで数える
+// ドライブのバックアップを、この端末が上書きしてよいか。'create'＝まだない／'update'＝上書きしてよい／'conflict'＝ほかの端末があとで保存した（どちらを残すか聞く）
+function bkDecide(remote, st, device) {
+  if (!remote) return 'create';
+  if (st.lastSeen && remote.savedAt === st.lastSeen) return 'update';
+  if (remote.device === device) return 'update';
+  return 'conflict';
+}
+function bkPayload(S, now, device, dname) { return JSON.stringify({ app: 'my-eigo', kind: 'backup', v: 1, savedAt: now, device, dname, data: S }); }
+function bkStamp(t) { const d = new Date(t), p = n => String(n).padStart(2, '0'); return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()); }
+function bkRemote(f) { if (!f) return null; const a = f.appProperties || {}; return { id: f.id, savedAt: +a.savedAt || 0, device: a.device || '', dname: a.dname || '', cards: +a.cards || 0, essays: +a.essays || 0, diaries: +a.diaries || 0 }; }
+// ドライブとのやりとり（Drive API v3）。f は fetch、t は通行証（アクセストークン）。印（appProperties の myEigo）でアプリのファイルを見分ける
+function bkApi(f, t) {
+  const H = { Authorization: 'Bearer ' + t }, B = 'https://www.googleapis.com/drive/v3/files', U = 'https://www.googleapis.com/upload/drive/v3/files', FIELDS = 'id,name,modifiedTime,trashed,appProperties';
+  async function j(r) {
+    if (r.ok) return r.json();
+    let m = ''; try { m = JSON.stringify(await r.json()); } catch (e) {}
+    const er = new Error(r.status === 401 ? 'ログインの期限切れです' : 'ドライブとやりとりできませんでした（' + r.status + '）');
+    er.status = r.status; er.scope = r.status === 403 && /insufficient|SCOPE/i.test(m); throw er;
+  }
+  const send = async (method, url, meta, body) => {
+    const b = 'myeigo' + Math.random().toString(36).slice(2);
+    const data = '--' + b + '\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n' + JSON.stringify(meta) + '\r\n--' + b + '\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n' + body + '\r\n--' + b + '--';
+    return j(await f(url, { method, headers: Object.assign({ 'Content-Type': 'multipart/related; boundary=' + b }, H), body: data }));
+  };
+  const json = (method, url, obj) => f(url, { method, headers: Object.assign({ 'Content-Type': 'application/json' }, H), body: JSON.stringify(obj) }).then(j);
+  return {
+    async find(kind) { return ((await j(await f(B + '?pageSize=10&orderBy=modifiedTime%20desc&spaces=drive&fields=files(' + FIELDS + ')&q=' + encodeURIComponent("appProperties has { key='myEigo' and value='" + kind + "' } and trashed=false"), { headers: H }))).files || [])[0] || null; },
+    async meta(id) { const r = await f(B + '/' + encodeURIComponent(id) + '?fields=' + FIELDS, { headers: H }); if (r.status === 404) return null; const m = await j(r); return m.trashed ? null : m; },
+    folder: name => json('POST', B + '?fields=id', { name, mimeType: 'application/vnd.google-apps.folder', appProperties: { myEigo: 'folder' } }),
+    create: (meta, body) => send('POST', U + '?uploadType=multipart&fields=id,appProperties', meta, body),
+    update: (id, meta, body) => send('PATCH', U + '/' + encodeURIComponent(id) + '?uploadType=multipart&fields=id,appProperties', meta, body),
+    copy: (id, name, appProperties) => json('POST', B + '/' + encodeURIComponent(id) + '/copy?fields=id', { name, appProperties }),
+    async read(id) { const r = await f(B + '/' + encodeURIComponent(id) + '?alt=media', { headers: H }); if (!r.ok) await j(r); return r.text(); }
+  };
+}
+async function bkFolder(api, st) {
+  let fo = st.folderId ? await api.meta(st.folderId) : null;
+  if (!fo) fo = await api.find('folder');
+  if (!fo) fo = await api.folder(BK.FOLDER);
+  st.folderId = fo.id; return fo.id;
+}
+async function bkFile(api, st) { let fi = st.fileId ? await api.meta(st.fileId) : null; if (!fi) fi = await api.find('backup'); return fi; }
+// 1回分の保存。o = { S, st（この端末の記録）, device, dname, api, now, force（古い英文を数に関係なく保管）, mode（'overwrite'＝ぶつかっても上書き） }
+async function bkRun(o) {
+  const { S, st, api } = o, now = o.now || Date.now(), res = { status: '', archived: 0 };
+  const folder = await bkFolder(api, st);
+  const q = S.oldEssays || [];
+  if (q.length && (q.length >= BK.ARCH_MIN || o.force)) {   // 古い英文は、上書きしない別のファイルに保管（あとから足すだけ）
+    const items = q.slice(), ids = new Set(items.map(e => e.id));
+    await api.create({ name: 'マイ英語_過去の英文_' + bkStamp(now) + '.json', parents: [folder], mimeType: 'application/json', appProperties: { myEigo: 'archive', device: o.device } },
+      JSON.stringify({ app: 'my-eigo', kind: 'archive', v: 1, savedAt: now, essays: items }));
+    S.oldEssays = (S.oldEssays || []).filter(e => !ids.has(e.id)); S.archivedCount = (S.archivedCount || 0) + items.length; res.archived = items.length;
+  }
+  const file = await bkFile(api, st), remote = bkRemote(file);
+  const d = o.mode === 'overwrite' ? (file ? 'update' : 'create') : bkDecide(remote, st, o.device);
+  if (d === 'conflict') { res.status = 'conflict'; res.remote = remote; return res; }
+  if (o.mode === 'overwrite' && file && bkDecide(remote, st, o.device) === 'conflict')   // ほかの端末の分は「置きかえ前」として残してから上書き
+    await api.copy(file.id, 'マイ英語_置きかえ前_' + bkStamp(now) + '.json', { myEigo: 'copy', device: remote.device });
+  const props = { myEigo: 'backup', savedAt: String(now), device: o.device, dname: o.dname, cards: String(S.cards.length), essays: String((S.essays || []).length), diaries: String((S.diaries || []).length) };
+  const body = bkPayload(S, now, o.device, o.dname);
+  const out = file ? await api.update(file.id, { appProperties: props }, body) : await api.create({ name: BK.FILE, parents: [folder], mimeType: 'application/json', appProperties: props }, body);
+  st.fileId = out.id || file.id; st.lastSeen = now; st.lastOk = now; res.status = 'ok'; return res;
+}
+// ドライブから戻す。いまの端末のデータは、消す前に「置きかえ前」としてドライブに残す。戻すデータ（data）を返す
+async function bkRestore(o) {
+  const { S, st, api } = o, now = o.now || Date.now();
+  const file = await bkFile(api, st);
+  if (!file) throw new Error('ドライブにバックアップがありません');
+  const remote = bkRemote(file), data = normalizeData(JSON.parse(await api.read(file.id)));
+  const has = S && ((S.cards || []).length || (S.essays || []).length || (S.diaries || []).length || (S.oldEssays || []).length);
+  if (has) await api.create({ name: 'マイ英語_置きかえ前_' + bkStamp(now) + '.json', parents: [await bkFolder(api, st)], mimeType: 'application/json', appProperties: { myEigo: 'copy', device: o.device } }, bkPayload(S, now, o.device, o.dname));
+  st.fileId = file.id; st.lastSeen = remote.savedAt;
+  return { data, savedAt: remote.savedAt, remote };
+}
+/* ================== BACKUP-END ================== */
+
 /* ---------- データ保存（この端末のブラウザの中だけに保存） ---------- */
 const KEY = 'eigo-app-v1';
 const todayStr = () => new Date().toLocaleDateString('sv-SE');
@@ -497,9 +603,27 @@ S.diaries = S.diaries || [];   // 前のバージョンのデータにも「日�
 S.essays = S.essays || [];
 markUsedFromEssays();
 S.autoState = S.autoState || { lastCheck: 0, files: {} };
-S.outputs = S.outputs || []; S.dictCache = S.dictCache || {};
+S.outputs = S.outputs || []; S.dictCache = S.dictCache || {}; S.oldEssays = S.oldEssays || [];
 initLog();
-function save() { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) { toast('保存できませんでした'); } }
+let saveFull = false;   // 保存の場所がいっぱいで、さいごの変更をこの端末に保存できていない
+// この端末に保存する。いっぱいのときは、作り直せる一時データを消してから入れ直す（bkSave）。それでもだめなら画面で知らせる
+function saveLocal() {
+  const r = bkSave(localStorage, KEY, S, 'eigo-snap-v1');
+  if (!r.ok) { if (!saveFull) toast('保存の場所がいっぱいで、保存できませんでした'); saveFull = true; return false; }
+  if (r.freed.includes('dict')) toast('保存の場所をあけるため、辞書で調べた結果の記録を消しました');
+  saveFull = false; return true;
+}
+function save() { const ok = saveLocal(); bkDirty(!ok); }   // 保存したら、ドライブへの自動バックアップも予約する
+/* ---------- ドライブへの自動バックアップ：この端末の記録と、いつ保存するか ---------- */
+const BKKEY = 'eigo-bk-v1';   // この端末だけの記録（オン／オフ、端末の番号、最後に保存した時刻など）。バックアップには入れない
+const BK_DELAY = 60 * 1000, BK_GAP = 3 * 60 * 1000, BK_RETRY = 10 * 60 * 1000;   // 変更から1分待って保存。保存と保存の間は3分以上あける。失敗したら10分後にもう一度
+let bkTimer = 0, bkBusy = false, bkLastRun = 0;
+function bkSt() { let st = {}; try { st = JSON.parse(localStorage.getItem(BKKEY)) || {}; } catch (e) {} if (!st.device) { st.device = 'd' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8); bkPut(st); } return st; }
+function bkPut(st) { try { localStorage.setItem(BKKEY, JSON.stringify(st)); } catch (e) {} }
+function bkUpdate(o) { const st = Object.assign(bkSt(), o); bkPut(st); return st; }   // 最新の記録を読み直してから書く（保存中に「変更あり」がついても消さない）
+function bkDirty(urgent) { const st = bkSt(); if (!st.on) return; if (!st.dirty) { st.dirty = true; bkPut(st); } bkSchedule(urgent ? 3000 : BK_DELAY); }
+function bkSchedule(ms) { clearTimeout(bkTimer); bkTimer = setTimeout(() => bkAuto(), Math.max(ms, bkLastRun + BK_GAP - Date.now())); }
+if (trimEssays(S)) saveLocal();   // 前のバージョンで50件をこえていた分も、消さずに保管待ちへ
 function rollDay() { if (S.daily.date !== todayStr()) { S.daily = { date: todayStr(), done: 0 }; save(); } }
 
 /* ---------- 小さな道具 ---------- */
@@ -574,25 +698,27 @@ async function nativeTokenPost(cid, extra) {
   const r = await nativeCall('httpPost', { url: 'https://oauth2.googleapis.com/token', body: form(Object.assign({ client_id: cid }, extra)) });
   let j = {}; try { j = JSON.parse(r.data || '{}'); } catch (e) {}
   if (r.status !== 200 || !j.access_token) { const er = new Error(j.error_description || j.error || ('ログインできませんでした（' + r.status + '）')); er.code = j.error; throw er; }
-  gTok = j.access_token; gTokExp = Date.now() + (j.expires_in || 3600) * 1000; gTokSave();
+  gTok = j.access_token; gTokExp = Date.now() + (j.expires_in || 3600) * 1000; gTokScope = j.scope || SCOPE_READ; gTokSave();
   if (j.refresh_token) try { localStorage.setItem(GRTKEY, j.refresh_token); } catch (e) {}
   return gTok;
 }
-async function nativeToken(cid, silent) {
-  if (gTokValid()) return gTok;
+async function nativeToken(cid, silent, need) {
+  if (gTokValid(need)) return gTok;
   const rt = localStorage.getItem(GRTKEY);
   if (rt) {   // 合い言葉があれば、ログイン画面なしで通行証を更新
-    try { return await nativeTokenPost(cid, { grant_type: 'refresh_token', refresh_token: rt }); }
+    try { const t = await nativeTokenPost(cid, { grant_type: 'refresh_token', refresh_token: rt }); if (!need || hasScope(need)) return t; }   // 前の合い言葉は「読み取り」だけのことがある。足りなければログインし直す
     catch (e) { if (e.code === 'invalid_grant') localStorage.removeItem(GRTKEY); else if (silent) throw e; }
   }
   if (silent) throw new Error('needTap');
   const id = cid.replace(/\.apps\.googleusercontent\.com$/, ''), scheme = 'com.googleusercontent.apps.' + id, redirect = scheme + ':/oauth2redirect';
   const verifier = randStr(48), state = randStr(16);
-  const url = 'https://accounts.google.com/o/oauth2/v2/auth?' + form({ client_id: cid, redirect_uri: redirect, response_type: 'code', scope: 'https://www.googleapis.com/auth/drive.readonly', code_challenge: b64url(sha256(verifier)), code_challenge_method: 'S256', state });
+  const url = 'https://accounts.google.com/o/oauth2/v2/auth?' + form({ client_id: cid, redirect_uri: redirect, response_type: 'code', scope: gScope(), code_challenge: b64url(sha256(verifier)), code_challenge_method: 'S256', state });
   const back = new URL((await nativeCall('authenticate', { url, scheme })).url.replace(/^[^:]+:\/*/, 'https://x/'));
   if (back.searchParams.get('error')) throw new Error(back.searchParams.get('error'));
   if (back.searchParams.get('state') !== state) throw new Error('ログインの確認に失敗しました');
-  return nativeTokenPost(cid, { grant_type: 'authorization_code', code: back.searchParams.get('code'), code_verifier: verifier, redirect_uri: redirect });
+  const t = await nativeTokenPost(cid, { grant_type: 'authorization_code', code: back.searchParams.get('code'), code_verifier: verifier, redirect_uri: redirect });
+  if (need && !hasScope(need)) throw new Error('ドライブへの保存が許可されませんでした');
+  return t;
 }
 function nativeLogout() { try { localStorage.removeItem(GRTKEY); } catch (e) {} gTokClear(); toast('Googleのログインを解除しました'); render(); }
 let voice = null;
@@ -1302,7 +1428,7 @@ function vDiary() {
       <button class="linkbtn" onclick="openDiaryId=${openDiaryId === d.id ? 'null' : `'${d.id}'`};render()">${openDiaryId === d.id ? 'とじる' : '全文を見る'}</button>
       <button class="linkbtn" onclick="toggleUsed('${d.id}')">${d.used ? '未使用にもどす' : '使用済みにする'}</button></div></div>`; }).join('');
   $('#app').innerHTML = `<h1>日記</h1>${S.autoState.status ? `<p class="sub" style="font-weight:700;margin:-6px 0 8px">自動読み込み：${esc(S.autoState.status)}</p>` : ''}${interestsLine() ? `<p class="sub" style="font-weight:700;margin:0 0 14px">関心テーマ：${esc(interestsLine().split(', ').slice(0, 4).join('・'))}</p>` : '<div style="height:6px"></div>'}
-  <div class="drivecard"><span class="ico">${ic('link', 24)}</span><div class="t"><b>Googleドライブ</b><div class="sub" style="font-weight:700">読むだけ・書き換えなし</div></div>
+  <div class="drivecard"><span class="ico">${ic('link', 24)}</span><div class="t"><b>Googleドライブ</b><div class="sub" style="font-weight:700">日記は読むだけ・書き換えなし</div></div>
     <button class="btn" onclick="${ok ? 'pickDiary()' : 'openWizard(1)'}">${ok ? (gReady ? 'えらぶ' : '準備中…') : '設定する'}</button></div>
   <button class="foldrow" onclick="pasteOpen=!pasteOpen;render()">貼り付けて追加${ic(pasteOpen ? 'x' : 'plus', 22)}</button>
   ${pasteOpen ? `<div class="card"><label style="margin-top:0">タイトル（なくてもOK）</label><input id="dtitle"><label>日記の本文</label><textarea id="dtext" style="min-height:100px"></textarea><button class="btn soft" style="margin-top:12px" onclick="addPasted()">追加</button></div>` : ''}
@@ -1401,7 +1527,7 @@ function vSet() {
     <div class="row"><button class="btn soft" onclick="autoDiary(true)">今すぐ確認</button><button class="btn soft" onclick="askNotify()">${'Notification' in window && Notification.permission === 'granted' ? '通知：許可ずみ' : '通知を許可する'}</button></div>
     ${S.autoState.status ? `<p class="sub" style="margin-top:10px">${esc(S.autoState.status)}</p>` : ''}`;
   const lbl = MODELS[g.model || DEFAULT_MODEL] || '';
-  $('#app').innerHTML = `<h1>設定</h1>
+  $('#app').innerHTML = `<h1>設定</h1>${bkAlertHtml()}
   ${n < 3 ? `<div class="prep"><div class="r2"><div><b style="font:700 calc(var(--fs,1)*17px) var(--font-heading)">はじめの準備</b><div class="sub" style="font-weight:700">${n} / 3 できました</div></div><button class="btn" onclick="openWizard(${done.indexOf(false) + 1})">つづける</button></div><div class="bar"><i style="width:${Math.round(n / 3 * 100)}%"></i></div></div>` : ''}
   <div class="card" style="padding:6px 18px">${row('g', 'link', 'Googleドライブ', esc(g.cid || '未設定'), done[0], gDetail)}${row('c', 'key', 'Claude（英文づくり）', g.ak ? 'APIキー · ' + esc(lbl.split('（')[0]) : 'APIキー未設定', done[1], cDetail)}${row('f', 'notebook', '日記フォルダ', g.folder ? 'フォルダ設定ずみ' : 'まだえらんでいません', done[2], fDetail)}</div>
   <div class="card"><div class="srow">1日のおさらい<span id="capv">${S.settings.cap}語</span></div>
@@ -1419,21 +1545,19 @@ function vSet() {
     <p class="sub" style="margin:8px 0 0">いまの声：${voice ? esc(voice.name) : '見つかりません'}。iPhoneは「設定→アクセシビリティ→読み上げコンテンツ→声」で、「拡張」や「プレミアム」の声をダウンロードすると、ぐっと自然になります。</p></div>
   ${usageHtml()}
   <div class="card"><b style="font:700 calc(var(--fs,1)*17px) var(--font-heading)">学習の考え方</b><p class="sub" style="margin:6px 0 12px">このアプリの工夫が、どんな研究にもとづいているかを、読めます。</p><button class="btn soft" onclick="phil=true;render();window.scrollTo(0,0)">読む</button></div>
-  <div class="card"><b style="font:700 calc(var(--fs,1)*17px) var(--font-heading)">バックアップ</b><p class="sub" style="margin:6px 0 12px">データ（日記の本文も含む）はこの端末の中だけにあります。機種変更やブラウザのデータ削除の前に保存しておくと安心です。</p>
-    <div class="row"><button class="btn soft" onclick="exportData()">書き出す</button><button class="btn soft" onclick="$('#imp').click()">読み込む</button></div>
-    <input type="file" id="imp" accept=".json" hidden onchange="importData(this.files[0])"></div>`;
+  ${bkHtml()}`;
   document.querySelectorAll('input[type=range]').forEach(rangeP);
 }
 
 /* ---------- 初回セットアップ（3ステップ・全画面） ---------- */
 let wiz = null;
 const WIZ = [
-  { t: 'Googleドライブを\nつなぎます', d: '日記を読むために使います。アプリは読むだけで、書き換えたり消したりはしません。', key: 'cid', type: 'text', ph: 'クライアントID',
+  { t: 'Googleドライブを\nつなぎます', d: '日記を読むために使います。アプリは日記を読むだけで、書き換えたり消したりはしません。（自動バックアップをオンにしたときだけ、アプリが作ったバックアップのファイルを書きます）', key: 'cid', type: 'text', ph: 'クライアントID',
     steps: [['Google Cloudで「ID」をつくる', '5分くらい'], ['できたIDをここに入れる', ''], ['ログインして日記フォルダをえらぶ', '']],
     more: `<details><summary>くわしい手順（Google Cloud）</summary><ol>
       <li><b>console.cloud.google.com</b> で新しいプロジェクトを作る</li>
       <li>「APIとサービス」→「ライブラリ」で <b>Google Drive API</b> を有効にする</li>
-      <li>「OAuth同意画面」（Google Auth Platform）を設定：種類は「外部」、テストユーザーに<b>自分のGmail</b>を追加、スコープは <b>drive.readonly</b>（ドライブの読み取り）</li>
+      <li>「OAuth同意画面」（Google Auth Platform）を設定：種類は「外部」、テストユーザーに<b>自分のGmail</b>を追加、スコープは <b>drive.readonly</b>（ドライブの読み取り）。ドライブへの自動バックアップも使うなら <b>drive.file</b>（アプリが作ったファイルだけ書ける）も追加</li>
       <li>「認証情報」→「OAuthクライアントID」→ 種類は<b>ウェブアプリ</b>。承認済みのJavaScript生成元に、このアプリのURLの「https://…github.io」の部分（/eigo-nikki は付けない）を入れる → できたIDを上の欄に</li></ol>
       <p class="sub">ログインのとき「このアプリは確認されていません」と出ますが、自分で作ったアプリなので「詳細」→「（アプリ名）に移動」で進めます。</p></details>` },
   { t: 'Claudeを\nつなぎます', d: '日記の文章がClaude APIに送られて、英文になります。キーは、この端末の中にだけ保存されます。', key: 'ak', type: 'password', ph: 'APIキー（sk-ant-…）',
@@ -2138,11 +2262,15 @@ function loadScript(src) {
 }
 // Googleの「通行証」（アクセストークン・1時間有効）は、この端末に保存しておく。開き直しても、1時間以内ならログインし直さなくてよい
 const GTOKKEY = 'eigo-gtok-v1';   // バックアップには入れない
-let gReady = false, gTok = null, gTokExp = 0;
-try { const t = JSON.parse(localStorage.getItem(GTOKKEY) || 'null'); if (t && t.exp > Date.now() + 60000) { gTok = t.tok; gTokExp = t.exp; } } catch (e) {}
-function gTokSave() { try { localStorage.setItem(GTOKKEY, JSON.stringify({ tok: gTok, exp: gTokExp })); } catch (e) {} }
+// 許可の範囲（スコープ）：日記を読むための「読み取り」と、自動バックアップをオンにしたときだけ「アプリが作ったファイルだけ書ける」（drive.file）
+const SCOPE_READ = 'https://www.googleapis.com/auth/drive.readonly', SCOPE_FILE = 'https://www.googleapis.com/auth/drive.file';
+function gScope() { return SCOPE_READ + (bkSt().on ? ' ' + SCOPE_FILE : ''); }
+let gReady = false, gTok = null, gTokExp = 0, gTokScope = SCOPE_READ;
+try { const t = JSON.parse(localStorage.getItem(GTOKKEY) || 'null'); if (t && t.exp > Date.now() + 60000) { gTok = t.tok; gTokExp = t.exp; gTokScope = t.scope || SCOPE_READ; } } catch (e) {}
+function gTokSave() { try { localStorage.setItem(GTOKKEY, JSON.stringify({ tok: gTok, exp: gTokExp, scope: gTokScope })); } catch (e) {} }
 function gTokClear() { gTok = null; gTokExp = 0; try { localStorage.removeItem(GTOKKEY); } catch (e) {} }
-function gTokValid() { return !!gTok && Date.now() < gTokExp - 60000; }
+function hasScope(s) { return String(gTokScope || '').split(/\s+/).includes(s); }
+function gTokValid(need) { return !!gTok && Date.now() < gTokExp - 60000 && (!need || hasScope(need)); }
 // ボタンを押した瞬間にログイン画面を開けるよう、部品は先に読み込んでおく（スマホは押した直後でないと窓が開かないため）
 function preloadGoogle() {
   if (NATIVE) { gReady = true; return; }   // iOSアプリは、Googleの部品を読み込まない
@@ -2150,17 +2278,116 @@ function preloadGoogle() {
   loadScript('https://accounts.google.com/gsi/client').then(() => { gReady = true; if (tab === 'diary') render(); }).catch(() => { _sc.loading = false; });
 }
 // silent=true（自動の確認）のときは、ログイン画面を開かない。通行証がなければ、あとでタップしてもらう
-function getToken(cid, silent) {
-  if (NATIVE) return nativeToken(cid, silent);   // iOSアプリ
+// need：その仕事に必要な許可（たとえば保存なら SCOPE_FILE）。ログイン画面では、オンになっている機能の分をまとめてお願いする
+function getToken(cid, silent, need) {
+  if (NATIVE) return nativeToken(cid, silent, need);   // iOSアプリ
   return new Promise((ok, ng) => {
-    if (gTokValid()) return ok(gTok);
+    if (gTokValid(need)) return ok(gTok);
     if (silent) return ng(new Error('needTap'));
     google.accounts.oauth2.initTokenClient({
-      client_id: cid, scope: 'https://www.googleapis.com/auth/drive.readonly',
-      callback: r => { if (r.error) return ng(new Error(r.error)); gTok = r.access_token; gTokExp = Date.now() + (r.expires_in || 3600) * 1000; gTokSave(); ok(gTok); },
+      client_id: cid, scope: gScope(),
+      callback: r => { if (r.error) return ng(new Error(r.error)); gTok = r.access_token; gTokExp = Date.now() + (r.expires_in || 3600) * 1000; gTokScope = r.scope || gScope(); gTokSave();
+        if (need && !hasScope(need)) return ng(new Error('ドライブへの保存が許可されませんでした')); ok(gTok); },
       error_callback: e => ng(new Error(e.type || 'ログインが中止されました'))
     }).requestAccessToken({ prompt: '' });   // 一度許可していれば、確認の画面は出ずに、すぐ閉じる
   });
+}
+/* ---------- ドライブへの自動バックアップ：ログイン・保存・戻す・画面（頭脳は BACKUP-START の中） ---------- */
+function bkDname() { const u = navigator.userAgent; return NATIVE ? 'iPhoneアプリ' : /iPad/.test(u) ? 'iPad' : /iPhone/.test(u) ? 'iPhone' : /Android/.test(u) ? 'Android' : 'パソコン'; }
+function bkWhen(t) { return new Date(t).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit' }); }
+function bkRender() { const a = document.activeElement; if ((tab === 'home' || tab === 'set') && !(a && /INPUT|TEXTAREA|SELECT/.test(a.tagName))) render(); }   // 入力中は画面を書き直さない
+// 通行証をもらう。interactive=false（自動）のときは、ログイン画面を出さない
+function bkToken(interactive) {
+  const c = gcfg();
+  if (!c.cid) return Promise.reject(new Error('先に設定の「Googleドライブ」で、クライアントIDを入れてください'));
+  if (interactive && !NATIVE && !gReady) { preloadGoogle(); return Promise.reject(new Error('準備中です。数秒待ってもう一度押してください')); }
+  return getToken(c.cid, !interactive, SCOPE_FILE);   // スマホは、押した直後でないとログインの窓が開かないので、ここまで待たずに呼ぶ
+}
+async function bkAuto() {   // 自動の保存（変更から1分後・アプリを閉じるとき・つながったとき）
+  const st = bkSt();
+  if (!st.on || st.conflict || !(st.dirty || saveFull)) return;
+  if (bkBusy) return bkSchedule(BK_GAP);
+  if (!navigator.onLine) { bkUpdate({ msg: 'オフラインです。つながったら保存します' }); return bkRender(); }
+  try { await bkToken(false); }
+  catch (e) { bkUpdate({ needLogin: true, msg: NATIVE ? 'Googleのログインが必要です' : 'ログインから1時間たったので、保存には「今すぐ保存」を押してください' }); return bkRender(); }
+  return bkExec({});
+}
+async function bkExec(o) {
+  const st = bkSt(); bkBusy = true; bkLastRun = Date.now(); bkUpdate({ dirty: false });
+  try {
+    const r = await bkRun({ S, st, device: st.device, dname: bkDname(), api: bkApi(fetch.bind(window), gTok), force: o.force || saveFull, mode: o.mode });
+    if (r.archived) saveLocal();   // 古い英文をドライブに保管できたので、この端末から外す
+    const keep = { folderId: st.folderId, fileId: st.fileId, lastSeen: st.lastSeen, lastOk: st.lastOk, needLogin: false };
+    if (r.status === 'conflict') bkUpdate(Object.assign(keep, { conflict: r.remote, dirty: true, msg: 'ほかの端末のバックアップがあるので、自動の保存を止めています' }));
+    else bkUpdate(Object.assign(keep, { conflict: null, msg: '' }));
+    return r;
+  } catch (e) {
+    const fix = { dirty: true, folderId: st.folderId, fileId: st.fileId };
+    if (e.status === 401) { gTokClear(); Object.assign(fix, { needLogin: true, msg: 'ログインの期限切れです。「今すぐ保存」を押してください' }); }
+    else if (e.scope) { gTokScope = SCOPE_READ; gTokSave(); Object.assign(fix, { needLogin: true, msg: 'ドライブへの保存の許可がありません。「今すぐ保存」を押して、ログインし直してください' }); }
+    else { Object.assign(fix, { msg: 'うまく保存できませんでした（' + (e.message || e) + '）。少しあとで、もう一度ためします' }); setTimeout(() => bkAuto(), BK_RETRY); }
+    bkUpdate(fix); return { status: 'error', message: fix.msg };
+  } finally { bkBusy = false; bkRender(); }
+}
+async function bkNow() {   // 「今すぐ保存」：古い英文も数に関係なく保管する
+  try { await bkToken(true); } catch (e) { return toast('Googleにつながりませんでした：' + e.message); }
+  const r = await bkExec({ force: true });
+  toast(r.status === 'ok' ? 'ドライブに保存しました' : r.status === 'conflict' ? 'ドライブに、ほかの端末のバックアップがあります' : r.message);
+  render();
+}
+function bkToggle(on) {
+  if (on && !gcfg().cid) { toast('先に「Googleドライブ」のクライアントIDを入れてください'); return render(); }
+  bkUpdate(on ? { on: true, dirty: true } : { on: false, conflict: null, needLogin: false, msg: '' });
+  if (on) bkNow(); else render();   // オンにしたら、すぐ1回保存（ここで、ログインし直して保存の許可をもらう）
+}
+async function bkRestoreUI() {   // 「ドライブから戻す」
+  try { await bkToken(true); } catch (e) { return toast('Googleにつながりませんでした：' + e.message); }
+  const st = bkSt(), api = bkApi(fetch.bind(window), gTok); let f;
+  try { f = await bkFile(api, st); } catch (e) { return toast('ドライブを読めませんでした：' + e.message); }
+  if (!f) return toast('ドライブに、バックアップがまだありません');
+  const rm = bkRemote(f);
+  if (!confirm('ドライブのバックアップ（' + (rm.dname || '') + '・' + bkWhen(rm.savedAt) + ' 保存）で、この端末のデータを置きかえます。\n単語' + rm.cards + '語・英文' + rm.essays + '本・日記' + rm.diaries + '件\n\nいまのこの端末のデータは、消す前にドライブへ「置きかえ前」として残します。よろしいですか？')) return;
+  bkBusy = true;
+  try {
+    const r = await bkRestore({ S, st, device: st.device, dname: bkDname(), api });
+    S = r.data; markUsedFromEssays(); initLog(); saveLocal(); applyLook();
+    bkUpdate({ folderId: st.folderId, fileId: st.fileId, lastSeen: st.lastSeen, conflict: null, dirty: false, needLogin: false, msg: '' });
+    toast('ドライブから戻しました');
+  } catch (e) { toast('戻せませんでした：' + e.message); }
+  finally { bkBusy = false; render(); }
+}
+async function bkUseLocal() {   // ぶつかったとき「この端末の方を残す」
+  try { await bkToken(true); } catch (e) { return toast('Googleにつながりませんでした：' + e.message); }
+  if (!confirm('この端末のデータで、ドライブのバックアップを上書きします。ドライブのいまのバックアップは「置きかえ前」として残します。よろしいですか？')) return;
+  const r = await bkExec({ mode: 'overwrite', force: true });
+  toast(r.status === 'ok' ? 'この端末のデータで保存しました' : r.message || '保存できませんでした'); render();
+}
+function bkWake(ms) { const st = bkSt(); if (st.on && (st.dirty || saveFull) && !st.conflict) bkSchedule(ms); }
+function bkHide() { const st = bkSt(); if (st.on && st.dirty && !bkBusy && !st.conflict && Date.now() - bkLastRun > 30000) { clearTimeout(bkTimer); bkAuto(); } }   // 閉じるときに、まだの変更があれば保存をためす
+function bkInit() { const st = bkSt(); if (st.on && gcfg().cid) { preloadGoogle(); bkWake(5000); } }
+// ホームと設定に出すお知らせ（ぶつかり・保存場所がいっぱい・1日以上保存できていない）
+function bkAlertHtml(home) {
+  const st = bkSt(); let h = '';
+  if (saveFull) h += `<div class="card"><b>この端末の保存場所が、いっぱいです</b><p class="sub" style="margin:6px 0 ${st.on ? 12 : 0}px">さいごの変更を、この端末に保存できていません。${st.on ? 'ドライブには保存します。' : '設定の「バックアップ」で、ドライブへの自動保存をオンにするか、データを書き出してください。'}</p>${st.on ? `<button class="btn soft" onclick="bkNow()">ドライブに保存</button>` : ''}</div>`;
+  if (st.on && st.conflict) { const c = st.conflict;
+    h += `<div class="card"><b>ドライブのバックアップ、どちらを残しますか？</b><p class="sub" style="margin:6px 0 12px">${esc(c.dname || 'ほかの端末')}で ${bkWhen(c.savedAt)} に保存したバックアップがあります（単語${c.cards}語・英文${c.essays}本）。この端末のデータとちがうかもしれないので、自動の保存を止めています。どちらを選んでも、もう一方はドライブに「置きかえ前」として残ります。</p>
+      <div class="row"><button class="btn soft" onclick="bkRestoreUI()">ドライブの方を使う</button><button class="btn soft" onclick="bkUseLocal()">この端末の方を残す</button></div></div>`; }
+  else if (home && st.on && st.needLogin && st.dirty && Date.now() - (st.lastOk || 0) > 864e5)
+    h += `<div class="card"><b>ドライブへの保存</b><p class="sub" style="margin:6px 0 12px">しばらく保存できていない変更があります。タップすると、ドライブに保存します。</p><button class="btn soft" onclick="bkNow()">ドライブに保存</button></div>`;
+  return h;
+}
+function bkHtml() {
+  const st = bkSt(), g = gcfg(), used = storageBytes(localStorage), pct = Math.min(100, Math.round(used / (5 * 1048576) * 100)), q = (S.oldEssays || []).length, arc = S.archivedCount || 0;
+  return `<div class="card"><b style="font:700 calc(var(--fs,1)*17px) var(--font-heading)">バックアップ</b><p class="sub" style="margin:6px 0 10px">データ（日記の本文も含む）は、この端末の中にあります。Googleドライブに自動で控えを残しておくと、機種変更やデータが消えたときに戻せます。</p>
+    <label class="chkrow"><input type="checkbox" ${st.on ? 'checked' : ''} ${g.cid ? '' : 'disabled'} onchange="bkToggle(this.checked)">Googleドライブに自動で保存する</label>
+    ${!g.cid ? '<p class="sub">先に、上の「Googleドライブ」でクライアントIDを入れてください。</p>' : ''}
+    ${st.on ? `<p class="sub" style="margin:2px 0 10px">保存先：ドライブの「${BK.FOLDER}」フォルダ<br>${st.lastOk ? '最後の保存：' + bkWhen(st.lastOk) : 'まだ保存していません'}${st.dirty ? '（まだ保存していない変更があります）' : ''}${st.msg ? '<br>' + esc(st.msg) : ''}</p>
+      <div class="row" style="margin-bottom:10px"><button class="btn soft" onclick="bkNow()" ${bkBusy ? 'disabled' : ''}>今すぐ保存</button><button class="btn soft" onclick="bkRestoreUI()" ${bkBusy ? 'disabled' : ''}>ドライブから戻す</button></div>` : ''}
+    <p class="sub" style="margin:6px 0">この端末の保存場所：${(used / 1048576).toFixed(1)}MB／約5MB（${pct}%）${pct >= 80 ? '。いっぱいに近づいています。ドライブへの自動保存をオンにすると、古い英文をドライブに移せます' : ''}</p>
+    ${q || arc ? `<p class="sub" style="margin:0 0 6px">新しい50本より前の英文：${arc ? 'ドライブに' + arc + '本保管' : ''}${q ? (arc ? '、' : '') + 'この端末で' + q + '本が保管待ち' : ''}</p>` : ''}
+    <p class="sub" style="margin:10px 0 8px">手動のバックアップ（ファイルに書き出す／読み込む）</p>
+    <div class="row"><button class="btn soft" onclick="exportData()">書き出す</button><button class="btn soft" onclick="$('#imp').click()">読み込む</button></div>
+    <input type="file" id="imp" accept=".json" hidden onchange="importData(this.files[0])"></div>`;
 }
 let dv = null;   // ドライブの一覧画面の状態 { items, q, sel, busy }
 async function pickDiary() {
@@ -2248,7 +2475,7 @@ async function generateEssay(d, select, run) {
   if (run !== undefined && run !== genRun) { const er = new Error('やめました'); er.cancelled = true; throw er; }   // 「やめる」を押されたら、保存しない
   const e = { id: 'e' + Date.now(), diaryId: d.id, diaryName: d.name, title: o.title || '', topic: String(o.topic || '').slice(0, 20), angle: String(o.angle || '').slice(0, 20), srcHash: hash(d.text), text: o.essay, createdAt: Date.now(), words: [], grammar: [],
     sentences: (o.sentences || []).filter(x => x && x.en).map(x => ({ en: String(x.en), ja: String(x.ja || '') })) };
-  S.essays.unshift(e); S.essays = S.essays.slice(0, 50);   // 保存（新しい順・50件まで）。英文ができた時点で、先に保存する
+  S.essays.unshift(e); trimEssays(S);   // 保存（新しい順）。画面に出すのは50件まで、古いものは消さずに保管待ちへ（ドライブに保管）。英文ができた時点で、先に保存する
   markUsed(d.id);   // この日記は「使用済み」
   if (select) { S.essayId = e.id; S.text = e.text; rtab = 'en'; rlist = false; }
   save(); genStep = 3; if (gen) render();
@@ -2349,7 +2576,7 @@ function schedEssay(o, fileId) {   // ファイルの中身 → アプリの英�
     if (items.some(Boolean)) e.svoc = { v: 1, items };
   }
   if (S.settings.auto !== false) e.words.forEach(w => { addWordCard(w, e); w.added = true; });   // 設定がオンなら、単語帳へ
-  S.essays.unshift(e); S.essays.sort((a, b) => b.createdAt - a.createdAt); S.essays = S.essays.slice(0, 50);
+  S.essays.unshift(e); S.essays.sort((a, b) => b.createdAt - a.createdAt); trimEssays(S);
   markUsed(d.id); return e;
 }
 async function schedImport() {   // 受け取った数を返す
@@ -2437,7 +2664,7 @@ function askNotify() {
   Notification.requestPermission().then(p => { toast(p === 'granted' ? '通知を許可しました' : '通知は許可されませんでした'); render(); });
 }
 function noticeHtml(skipTap) {
-  const n = S.notice, A = S.autoState; let h = '';
+  const n = S.notice, A = S.autoState; let h = bkAlertHtml(true);
   if (n && !n.seen) h += `<div class="notice"><button class="nbody" onclick="openNotice()"><span class="dot"></span>新しい英文ができました</button><button class="nlater" onclick="S.notice.seen=true;save();render()">あとで</button></div>`;
   if (A.needTap && !skipTap) h += `<div class="card"><b>日記の確認</b><p class="sub" style="margin:6px 0 12px">Googleのログインが必要です。タップして、フォルダの日記を確認します。</p><button class="btn soft" onclick="autoDiary(true)">日記を確認する</button></div>`;
   return h;
@@ -2510,7 +2737,7 @@ function exportData() {
 }
 function importData(f) {
   if (!f) return; const r = new FileReader();
-  r.onload = () => { try { const d = JSON.parse(r.result); if (!d.cards) throw 0; S = d; S.diaries = S.diaries || []; S.essays = S.essays || []; S.autoState = S.autoState || { lastCheck: 0, files: {} }; S.outputs = S.outputs || []; S.dictCache = S.dictCache || {}; markUsedFromEssays(); initLog(); save(); applyLook(); toast('読み込みました'); render(); } catch (e) { toast('読み込めませんでした'); } };
+  r.onload = () => { try { S = normalizeData(JSON.parse(r.result)); markUsedFromEssays(); initLog(); save(); applyLook(); toast('読み込みました'); render(); } catch (e) { toast('読み込めませんでした'); } };   // ドライブのバックアップのファイルも、そのまま読み込める
   r.readAsText(f);
 }
 
@@ -2519,7 +2746,9 @@ if (window.matchMedia) matchMedia('(prefers-color-scheme: dark)').addEventListen
 if (!S.onboarded && !gcfg().cid && !gcfg().ak && !gcfg().folder && !S.essays.length && !S.cards.length && !S.diaries.length) wiz = 1;   // はじめて開いたとき
 render();
 setTimeout(() => autoDiary(false), 600);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) autoDiary(false); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { autoDiary(false); bkWake(2000); } else bkHide(); });
+window.addEventListener('online', () => bkWake(2000));
+bkInit();
 if (!NATIVE && 'serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 </script>
 </body>
